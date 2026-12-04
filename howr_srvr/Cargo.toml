@@ -1,0 +1,19 @@
+[package]
+name = "howr_srvr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+argon2 = "0.6.0"
+axum = "0.8.9"
+blake3 = "1.8.9"
+fastcdc = "5.0.0"
+local-ip-address = "0.6.13"
+mdns-sd = "0.22.1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+walkdir = "2.5.1"
+zstd = "0.14.5"

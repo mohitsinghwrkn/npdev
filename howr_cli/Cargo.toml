@@ -1,0 +1,20 @@
+[package]
+name = "howr_cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1.8.9"
+fastcdc = "5.0.0"
+mdns-sd = "0.22.1"
+reqwest = { version = "0.13.5", features = ["blocking", "json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+slint = "1.19.1"
+walkdir = "2.5.1"
+windows-service = "0.8.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment"] }
+zstd = "0.14.5"
+
+[build-dependencies]
+slint-build = "1.19.1"

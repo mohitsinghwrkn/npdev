@@ -1,0 +1,382 @@
+component HowrButton inherits Rectangle {
+    in property <string> label;
+    in property <color> bg-color: #0ea5e9;
+    in property <color> hover-color: #38bdf8;
+    in property <color> border-col: transparent;
+    in property <color> text-color: #ffffff;
+    in property <bool> is-enabled: true;
+    callback clicked();
+
+    height: 44px;
+    border-radius: 8px;
+    border-width: border-col == transparent ? 0px : 1px;
+    border-color: border-col;
+    background: !is-enabled ? #1e293b : (ta.has-hover ? hover-color : bg-color);
+
+    Text {
+        text: root.label;
+        color: !root.is-enabled ? #64748b : root.text-color;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.is-enabled;
+        mouse-cursor: root.is-enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component LoginWindow inherits Window {
+    title: "HoWR — Lab Lock";
+    always-on-top: true;
+    no-frame: true;
+
+    in-out property <bool> logged-in: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> server-found: false;
+    in-out property <bool> dev-mode: false;
+    in-out property <string> server-status: "Searching for HoWR server on LAN...";
+    in-out property <string> active-user: "";
+    in-out property <string> status-text: "";
+    in-out property <string> confirm-mode: "";
+
+    width: logged-in ? 520px : 1920px;
+    height: logged-in ? 195px : 1080px;
+    background: #0b1120;
+
+    callback login-clicked(string, string);
+    callback logout-clicked();
+    callback redownload-clicked();
+    callback discard-clicked();
+    callback dev-exit-clicked();
+
+    // =========================================================
+    // STATE 1: FULL-SCREEN LOCKED MODE
+    // =========================================================
+    if !logged-in : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #0b1120;
+
+        FocusScope {
+            key-pressed(event) => {
+                if (root.dev-mode && event.text == Key.Escape) {
+                    root.dev-exit-clicked();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        Rectangle {
+            width: 440px;
+            height: 460px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #1e293b;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #334155;
+
+            VerticalLayout {
+                padding: 32px;
+                spacing: 14px;
+
+                // HoWR Pill Badge
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 76px;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: #0c4a6e;
+                        border-width: 1px;
+                        border-color: #0ea5e9;
+                        Text {
+                            text: "HoWR";
+                            color: #38bdf8;
+                            font-size: 13px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Workstation Locked";
+                    color: #f8fafc;
+                    font-size: 22px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                // Live Server Connection Badge
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: 4px;
+                        border-radius: 4px;
+                        background: root.server-found ? #22c55e : #f59e0b;
+                    }
+                    Text {
+                        text: root.server-status;
+                        color: root.server-found ? #86efac : #fcd34d;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+
+                // Username Input
+                Rectangle {
+                    height: 42px;
+                    background: #0f172a;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: user-input.has-focus ? #0ea5e9 : #334155;
+
+                    user-input := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        color: #f8fafc;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        enabled: !root.busy;
+                    }
+
+                    if user-input.text == "" : Text {
+                        x: 12px;
+                        text: "Student Username";
+                        color: #64748b;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Password Input
+                Rectangle {
+                    height: 42px;
+                    background: #0f172a;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: pass-input.has-focus ? #0ea5e9 : #334155;
+
+                    pass-input := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        color: #f8fafc;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        input-type: InputType.password;
+                        enabled: !root.busy;
+                        accepted => {
+                            root.login-clicked(user-input.text, pass-input.text);
+                            pass-input.text = "";
+                        }
+                    }
+
+                    if pass-input.text == "" : Text {
+                        x: 12px;
+                        text: "Password";
+                        color: #64748b;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Primary Unlock Button
+                HowrButton {
+                    label: root.busy ? "Unlocking Workspace..." : "Unlock Workspace";
+                    height: 44px;
+                    bg-color: #0ea5e9;
+                    hover-color: #38bdf8;
+                    text-color: #0b1120;
+                    is-enabled: !root.busy;
+                    clicked => {
+                        root.login-clicked(user-input.text, pass-input.text);
+                        pass-input.text = "";
+                    }
+                }
+
+                // Dev Escape Button (Hidden in release builds)
+                if root.dev-mode : HowrButton {
+                    label: "Exit (Esc)";
+                    height: 40px;
+                    bg-color: #1e293b;
+                    hover-color: #334155;
+                    border-col: #475569;
+                    text-color: #cbd5e1;
+                    clicked => { root.dev-exit-clicked(); }
+                }
+
+                if root.status-text != "" : Text {
+                    text: root.status-text;
+                    color: #f87171;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: "The Northern Power Labs";
+                    color: #64748b;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    // =========================================================
+    // STATE 2: ACTIVE FLOATING SESSION BAR
+    // =========================================================
+    if logged-in : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #0f172a;
+        border-width: 1px;
+        border-color: #334155;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    y: 5px;
+                    border-radius: 5px;
+                    background: #22c55e;
+                }
+                Text {
+                    text: "HoWR Active: " + root.active-user;
+                    color: #f8fafc;
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+            }
+
+            if root.confirm-mode == "" : VerticalLayout {
+                spacing: 10px;
+
+                HowrButton {
+                    label: root.busy ? "Syncing Blocks..." : "Save & Logout";
+                    height: 44px;
+                    bg-color: #0ea5e9;
+                    hover-color: #38bdf8;
+                    text-color: #0b1120;
+                    is-enabled: !root.busy;
+                    clicked => { root.logout-clicked(); }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    HowrButton {
+                        label: "Re-download Files";
+                        height: 38px;
+                        bg-color: #1e293b;
+                        hover-color: #334155;
+                        border-col: #475569;
+                        text-color: #e2e8f0;
+                        is-enabled: !root.busy;
+                        clicked => { root.confirm-mode = "redownload"; }
+                    }
+
+                    HowrButton {
+                        label: "Discard & Logout";
+                        height: 38px;
+                        bg-color: #450a0a;
+                        hover-color: #7f1d1d;
+                        border-col: #991b1b;
+                        text-color: #fecaca;
+                        is-enabled: !root.busy;
+                        clicked => { root.confirm-mode = "discard"; }
+                    }
+                }
+            }
+
+            if root.confirm-mode == "redownload" : VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Overwrite matching files from server? (New local files stay safe)";
+                    color: #fbbf24;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    HowrButton {
+                        label: "Yes, Re-download";
+                        height: 38px;
+                        bg-color: #d97706;
+                        hover-color: #f59e0b;
+                        text-color: #ffffff;
+                        clicked => {
+                            root.confirm-mode = "";
+                            root.redownload-clicked();
+                        }
+                    }
+                    HowrButton {
+                        label: "Cancel";
+                        height: 38px;
+                        bg-color: #334155;
+                        hover-color: #475569;
+                        text-color: #f8fafc;
+                        clicked => { root.confirm-mode = ""; }
+                    }
+                }
+            }
+
+            if root.confirm-mode == "discard" : VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Wipe ALL local files without saving?";
+                    color: #f87171;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    HowrButton {
+                        label: "Yes, Wipe & Logout";
+                        height: 38px;
+                        bg-color: #dc2626;
+                        hover-color: #ef4444;
+                        text-color: #ffffff;
+                        clicked => {
+                            root.confirm-mode = "";
+                            root.discard-clicked();
+                        }
+                    }
+                    HowrButton {
+                        label: "Cancel";
+                        height: 38px;
+                        bg-color: #334155;
+                        hover-color: #475569;
+                        text-color: #f8fafc;
+                        clicked => { root.confirm-mode = ""; }
+                    }
+                }
+            }
+
+            if root.status-text != "" : Text {
+                text: root.status-text;
+                color: #38bdf8;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
