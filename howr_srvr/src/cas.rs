@@ -1,13 +1,12 @@
 use fastcdc::v2020::FastCDC;
 use serde::{Deserialize, Serialize};
 use std::{
+    env,
     fs::{self, File},
     io::{Cursor, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
-
-pub const CAS_DIR: &str = "../server_vault/cas_chunks";
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct FileEntry {
@@ -30,42 +29,55 @@ impl WorkspaceManifest {
     }
 }
 
+pub fn vault_root_dir() -> PathBuf {
+    if env::var("HOWR_DEV_PATHS").is_ok() || cfg!(debug_assertions) {
+        return PathBuf::from("../server_vault");
+    }
+    PathBuf::from(r"C:\ProgramData\HoWR\server_vault")
+}
+
+pub fn cas_dir() -> PathBuf {
+    vault_root_dir().join("cas_chunks")
+}
+
+pub fn user_vault_dir(username: &str) -> PathBuf {
+    vault_root_dir().join(username)
+}
+
 pub fn init_cas_store() {
-    fs::create_dir_all(CAS_DIR).expect("Failed to create cas_chunks directory");
+    fs::create_dir_all(cas_dir()).expect("Failed to create cas_chunks directory");
 }
 
 pub fn chunk_exists(hash: &str) -> bool {
     if !is_valid_hash(hash) {
         return false;
     }
-    Path::new(&format!("{}/{}.zst", CAS_DIR, hash)).exists()
+    cas_dir().join(format!("{}.zst", hash)).exists()
 }
 
 pub fn is_valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Compresses raw bytes with zstd and stores in cas_chunks/<blake3>.zst if not already present
 pub fn store_raw_chunk(raw_bytes: &[u8]) -> Result<String, String> {
     let hash = blake3::hash(raw_bytes).to_hex().to_string();
-    let dest = format!("{}/{}.zst", CAS_DIR, hash);
-    if !Path::new(&dest).exists() {
+    let dest = cas_dir().join(format!("{}.zst", hash));
+    if !dest.exists() {
         let compressed = zstd::stream::encode_all(Cursor::new(raw_bytes), 3)
             .map_err(|e| format!("zstd encode error: {}", e))?;
-        let tmp = format!("{}.tmp", dest);
+        let tmp = cas_dir().join(format!("{}.zst.tmp", hash));
         fs::write(&tmp, &compressed).map_err(|e| format!("Chunk write failed: {}", e))?;
         fs::rename(&tmp, &dest).map_err(|e| format!("Chunk rename failed: {}", e))?;
     }
     Ok(hash)
 }
 
-/// Accepts already zstd-compressed bytes from client, decompresses to verify BLAKE3 hash, and stores
 pub fn verify_and_store_zst_chunk(expected_hash: &str, zst_bytes: &[u8]) -> Result<(), String> {
     if !is_valid_hash(expected_hash) {
         return Err("Invalid BLAKE3 hash format".to_string());
     }
-    let dest = format!("{}/{}.zst", CAS_DIR, expected_hash);
-    if Path::new(&dest).exists() {
+    let dest = cas_dir().join(format!("{}.zst", expected_hash));
+    if dest.exists() {
         return Ok(());
     }
 
@@ -76,7 +88,7 @@ pub fn verify_and_store_zst_chunk(expected_hash: &str, zst_bytes: &[u8]) -> Resu
         return Err("BLAKE3 integrity mismatch".to_string());
     }
 
-    let tmp = format!("{}.tmp", dest);
+    let tmp = cas_dir().join(format!("{}.zst.tmp", expected_hash));
     fs::write(&tmp, zst_bytes).map_err(|e| format!("Chunk write failed: {}", e))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Chunk rename failed: {}", e))?;
     Ok(())
@@ -86,11 +98,10 @@ pub fn read_zst_chunk(hash: &str) -> Result<Vec<u8>, String> {
     if !is_valid_hash(hash) {
         return Err("Invalid hash".to_string());
     }
-    let path = format!("{}/{}.zst", CAS_DIR, hash);
+    let path = cas_dir().join(format!("{}.zst", hash));
     fs::read(&path).map_err(|_| "Chunk not found".to_string())
 }
 
-/// Slices a single file on disk using FastCDC (8KB min / 16KB avg / 64KB max) and ingests chunks
 pub fn ingest_file(path: &Path) -> Result<Vec<String>, String> {
     let mut f = File::open(path).map_err(|e| format!("Open failed: {}", e))?;
     let mut data = Vec::new();
@@ -113,7 +124,7 @@ pub fn ingest_file(path: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn load_user_manifest(username: &str) -> WorkspaceManifest {
-    let manifest_path = format!("../server_vault/{}/manifest.json", username);
+    let manifest_path = user_vault_dir(username).join("manifest.json");
     if let Ok(json_str) = fs::read_to_string(&manifest_path) {
         if let Ok(m) = serde_json::from_str::<WorkspaceManifest>(&json_str) {
             return m;
@@ -123,10 +134,10 @@ pub fn load_user_manifest(username: &str) -> WorkspaceManifest {
 }
 
 pub fn save_user_manifest(username: &str, manifest: &WorkspaceManifest) -> Result<(), String> {
-    let user_dir = format!("../server_vault/{}", username);
+    let user_dir = user_vault_dir(username);
     fs::create_dir_all(&user_dir).map_err(|e| format!("Create user dir failed: {}", e))?;
-    let manifest_path = format!("{}/manifest.json", user_dir);
-    let tmp_path = format!("{}/manifest.json.tmp", user_dir);
+    let manifest_path = user_dir.join("manifest.json");
+    let tmp_path = user_dir.join("manifest.json.tmp");
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|e| format!("Manifest serialize failed: {}", e))?;
     let mut f = File::create(&tmp_path).map_err(|e| format!("Temp manifest failed: {}", e))?;
@@ -137,10 +148,38 @@ pub fn save_user_manifest(username: &str, manifest: &WorkspaceManifest) -> Resul
     Ok(())
 }
 
-/// One-time automatic migration: converts any legacy server_vault/<user>/wrkn folder into CAS + manifest.json
+/// Merges a crashed Desktop scan directly into the user's regular manifest.json
+/// inside a top-level `Recovery_<timestamp>` folder.
+pub fn merge_recovery_into_manifest(
+    username: &str,
+    folder_name: &str,
+    crashed_manifest: &WorkspaceManifest,
+) -> Result<(), String> {
+    let mut existing = load_user_manifest(username);
+
+    if !existing.dirs.iter().any(|d| d == folder_name) {
+        existing.dirs.push(folder_name.to_string());
+    }
+    for dir in &crashed_manifest.dirs {
+        let prefixed = format!("{}/{}", folder_name, dir);
+        if !existing.dirs.iter().any(|d| d == &prefixed) {
+            existing.dirs.push(prefixed);
+        }
+    }
+    for file in &crashed_manifest.files {
+        existing.files.push(FileEntry {
+            path: format!("{}/{}", folder_name, file.path),
+            size: file.size,
+            chunks: file.chunks.clone(),
+        });
+    }
+
+    save_user_manifest(username, &existing)
+}
+
 pub fn migrate_legacy_vaults() {
-    let vault_root = Path::new("../server_vault");
-    let entries = match fs::read_dir(vault_root) {
+    let vault_root = vault_root_dir();
+    let entries = match fs::read_dir(&vault_root) {
         Ok(e) => e,
         Err(_) => return,
     };
@@ -190,11 +229,10 @@ pub fn migrate_legacy_vaults() {
     }
 }
 
-/// Returns (unique_chunk_count, physical_disk_mb_string) across the entire shared CAS store
 pub fn cas_pool_stats() -> (usize, String) {
     let mut count = 0usize;
     let mut bytes = 0u64;
-    if let Ok(entries) = fs::read_dir(CAS_DIR) {
+    if let Ok(entries) = fs::read_dir(cas_dir()) {
         for e in entries.filter_map(|r| r.ok()) {
             if e.path().is_file() {
                 count += 1;

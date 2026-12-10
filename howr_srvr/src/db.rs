@@ -45,14 +45,15 @@ impl Db {
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS users (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                username      TEXT NOT NULL UNIQUE,
-                full_name     TEXT NOT NULL,
-                role          TEXT NOT NULL DEFAULT 'student',
-                password_hash TEXT NOT NULL,
-                quota_mb      INTEGER NOT NULL DEFAULT 500,
-                is_active     INTEGER NOT NULL DEFAULT 1,
-                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                username        TEXT NOT NULL UNIQUE,
+                full_name       TEXT NOT NULL,
+                role            TEXT NOT NULL DEFAULT 'student',
+                password_hash   TEXT NOT NULL,
+                quota_mb        INTEGER NOT NULL DEFAULT 500,
+                is_active       INTEGER NOT NULL DEFAULT 1,
+                recovery_notice TEXT NOT NULL DEFAULT '',
+                created_at      TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -81,6 +82,12 @@ impl Db {
             );",
         )?;
 
+        // Safe migration for existing howr.db files created prior to recovery_notice column
+        let _ = conn.execute(
+            "ALTER TABLE users ADD COLUMN recovery_notice TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -96,8 +103,8 @@ impl Db {
         };
 
         if count == 0 {
-            self.create_user("admin", "Lab Administrator", "admin", "admin123", 2048)?;
-            self.create_user("student1", "Student One", "student", "pass123", 500)?;
+            self.create_user("admin", "Lab Administrator", "admin", "admin", 2048)?;
+            self.create_user("stud", "Student One", "student", "stud", 500)?;
             println!("Seeded default SQLite users: 'admin' and 'student1'");
         }
         Ok(())
@@ -108,6 +115,55 @@ impl Db {
             .hash_password(plain.as_bytes())
             .map(|h| h.to_string())
             .map_err(|e| format!("Hash error: {}", e))
+    }
+
+    pub fn user_exists(&self, username: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE username = ?1",
+            params![username],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    pub fn get_user_quota_mb(&self, user_id: i64) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT quota_mb FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(500)
+    }
+
+    pub fn set_user_recovery_notice(&self, username: &str, notice: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE users SET recovery_notice = ?1 WHERE username = ?2",
+            params![notice, username],
+        );
+    }
+
+    /// Reads and immediately clears the one-time recovery banner so it shows only on first login
+    pub fn take_user_recovery_notice(&self, username: &str) -> String {
+        let conn = self.conn.lock().unwrap();
+        let notice: String = conn
+            .query_row(
+                "SELECT recovery_notice FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+
+        if !notice.is_empty() {
+            let _ = conn.execute(
+                "UPDATE users SET recovery_notice = '' WHERE username = ?1",
+                params![username],
+            );
+        }
+        notice
     }
 
     pub fn create_user(
@@ -135,7 +191,6 @@ impl Db {
         Ok(())
     }
 
-    /// Authenticates any user (client login) and issues a session token
     pub fn authenticate_and_create_session(
         &self,
         username: &str,
@@ -198,7 +253,6 @@ impl Db {
         Ok(token)
     }
 
-    /// Authenticates specifically an 'admin' role user for the web dashboard
     pub fn authenticate_admin(
         &self,
         username: &str,
@@ -237,7 +291,6 @@ impl Db {
         Ok(token)
     }
 
-    /// Verifies that an admin cookie token belongs to an active admin
     pub fn verify_admin_token(&self, token: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -298,7 +351,27 @@ impl Db {
         );
     }
 
-    // --- ADMIN CONSOLE QUERIES & MUTATIONS ---
+    pub fn log_recovery_event(&self, username: &str, pc_hostname: &str, details: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (actor, event_type, pc_hostname, details)
+             VALUES (?1, 'POWER_CUT_RECOVERY', ?2, ?3)",
+            params![username, pc_hostname, details],
+        );
+    }
+
+    pub fn log_quota_exceeded(&self, username: &str, pc_hostname: &str, used_mb: f64, quota_mb: i64) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (actor, event_type, pc_hostname, details)
+             VALUES (?1, 'QUOTA_EXCEEDED', ?2, ?3)",
+            params![
+                username,
+                pc_hostname,
+                format!("Blocked sync: {:.1} MB / {} MB limit", used_mb, quota_mb)
+            ],
+        );
+    }
 
     pub fn list_users(&self) -> Vec<UserRow> {
         let conn = self.conn.lock().unwrap();
@@ -415,7 +488,6 @@ impl Db {
             .flatten();
 
         if let Some(ref uname) = username {
-            // Prevent deleting the primary 'admin' account so you never lock yourself out
             if uname == "admin" {
                 return None;
             }

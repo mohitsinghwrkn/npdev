@@ -14,7 +14,7 @@ use axum::{
 use cas::WorkspaceManifest;
 use db::Db;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, sync::Arc};
+use std::{collections::HashSet, env, fs, sync::Arc};
 
 #[derive(Deserialize)]
 struct LoginRequest {
@@ -28,6 +28,7 @@ struct LoginRequest {
 struct LoginResponse {
     token: String,
     manifest: WorkspaceManifest,
+    recovery_notice: String,
 }
 
 #[derive(Serialize)]
@@ -35,14 +36,32 @@ struct SyncPlanResponse {
     missing_chunks: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct QuotaExceededResponse {
+    used_mb: f64,
+    quota_mb: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct RecoveryCommitRequest {
+    username: String,
+    pc_hostname: String,
+    recovered_at_label: String,
+    manifest: WorkspaceManifest,
+}
+
 #[tokio::main]
 async fn main() {
-    fs::create_dir_all("../server_vault").expect("Failed to create server_vault");
+    let vault_root = cas::vault_root_dir();
+    fs::create_dir_all(&vault_root).expect("Failed to create server_vault directory");
     cas::init_cas_store();
     cas::migrate_legacy_vaults();
 
+    let db_path = vault_root.join("howr.db");
     let database = Arc::new(
-        Db::init("../server_vault/howr.db").expect("Failed to initialize SQLite database"),
+        Db::init(db_path.to_str().expect("Invalid DB path"))
+            .expect("Failed to initialize SQLite database"),
     );
 
     let port: u16 = 8000;
@@ -56,6 +75,10 @@ async fn main() {
         .route("/sync/plan", post(handle_sync_plan))
         .route("/sync/upload/{hash}", post(handle_upload_chunk))
         .route("/sync/commit", post(handle_sync_commit))
+        // Power-Cut Recovery (merges directly into user's regular manifest.json)
+        .route("/recovery/plan", post(handle_recovery_plan))
+        .route("/recovery/upload/{hash}", post(handle_recovery_upload_chunk))
+        .route("/recovery/commit", post(handle_recovery_commit))
         // Embedded Admin Web Console
         .route("/admin", get(admin::admin_dashboard))
         .route("/admin/login", post(admin::admin_login))
@@ -68,7 +91,11 @@ async fn main() {
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024));
 
     let bind_addr = format!("0.0.0.0:{}", port);
-    println!("HoWR srvr (BLAKE3 CAS + zstd Delta) listening on http://{}", bind_addr);
+    println!(
+        "HoWR srvr listening on http://{} (Vault: {})",
+        bind_addr,
+        vault_root.display()
+    );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
@@ -92,7 +119,58 @@ fn require_session(
     Ok((user_id, username, pc, token))
 }
 
-// 1. LOGIN: Verify credentials, issue X-Session-Token + return current WorkspaceManifest
+fn require_lab_recovery_key(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let expected = env::var("HOWR_LAB_RECOVERY_KEY")
+        .unwrap_or_else(|_| "howr-lab-recovery-default-key".to_string());
+    let provided = headers
+        .get("X-Lab-Recovery-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .unwrap_or("");
+
+    if provided == expected {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "Invalid X-Lab-Recovery-Key"))
+    }
+}
+
+fn check_user_quota(
+    db: &Db,
+    user_id: i64,
+    username: &str,
+    pc_hostname: &str,
+    manifest: &WorkspaceManifest,
+    log_audit: bool,
+) -> Result<(), (StatusCode, Json<QuotaExceededResponse>)> {
+    let quota_mb = db.get_user_quota_mb(user_id);
+    if quota_mb <= 0 {
+        return Ok(());
+    }
+    let (_, total_bytes) = manifest.stats();
+    let max_bytes = (quota_mb as u64) * 1024 * 1024;
+
+    if total_bytes > max_bytes {
+        let used_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        if log_audit {
+            db.log_quota_exceeded(username, pc_hostname, used_mb, quota_mb);
+        }
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(QuotaExceededResponse {
+                used_mb,
+                quota_mb,
+                message: format!(
+                    "Storage limit exceeded ({:.1} MB used of {} MB quota).",
+                    used_mb, quota_mb
+                ),
+            }),
+        ));
+    }
+    Ok(())
+}
+
+// 1. LOGIN: Returns user's regular manifest.json + one-time recovery_notice (cleared on read)
 async fn handle_login(
     State(db): State<Arc<Db>>,
     Json(payload): Json<LoginRequest>,
@@ -110,6 +188,8 @@ async fn handle_login(
     };
 
     let manifest = cas::load_user_manifest(&payload.username);
+    let recovery_notice = db.take_user_recovery_notice(&payload.username);
+
     println!(
         "Unlocked '{}' on {} ({} files in manifest)",
         payload.username,
@@ -123,12 +203,16 @@ async fn handle_login(
             header::HeaderName::from_static("x-session-token"),
             token.clone(),
         )],
-        Json(LoginResponse { token, manifest }),
+        Json(LoginResponse {
+            token,
+            manifest,
+            recovery_notice,
+        }),
     )
         .into_response()
 }
 
-// 2. GET MANIFEST: Used by client for non-destructive Re-download overlay
+// 2. GET MANIFEST
 async fn handle_get_manifest(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
@@ -141,7 +225,7 @@ async fn handle_get_manifest(
     (StatusCode::OK, Json(manifest)).into_response()
 }
 
-// 3. GET CHUNK: Streams compressed zstd chunk by BLAKE3 hash
+// 3. GET CHUNK
 async fn handle_get_chunk(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
@@ -162,36 +246,31 @@ async fn handle_get_chunk(
     }
 }
 
-// 4. SYNC PLAN: Client submits local manifest; server returns only missing BLAKE3 chunk hashes
+// 4. SYNC PLAN
 async fn handle_sync_plan(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
     Json(manifest): Json<WorkspaceManifest>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_session(&db, &headers) {
-        return err.into_response();
-    }
+    let (user_id, username, pc_hostname, _) = match require_session(&db, &headers) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
 
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    for file in &manifest.files {
-        for hash in &file.chunks {
-            if seen.insert(hash.clone()) && !cas::chunk_exists(hash) {
-                missing.push(hash.clone());
-            }
-        }
+    if let Err(quota_err) = check_user_quota(&db, user_id, &username, &pc_hostname, &manifest, true) {
+        return quota_err.into_response();
     }
 
     (
         StatusCode::OK,
         Json(SyncPlanResponse {
-            missing_chunks: missing,
+            missing_chunks: compute_missing_chunks(&manifest),
         }),
     )
         .into_response()
 }
 
-// 5. UPLOAD CHUNK: Client streams zstd-compressed block; server verifies BLAKE3 & deduplicates
+// 5. UPLOAD CHUNK
 async fn handle_upload_chunk(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
@@ -208,7 +287,7 @@ async fn handle_upload_chunk(
     }
 }
 
-// 6. COMMIT MANIFEST & LOGOUT: Saves updated manifest, records snapshot, closes session
+// 6. COMMIT MANIFEST & LOGOUT
 async fn handle_sync_commit(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
@@ -219,7 +298,12 @@ async fn handle_sync_commit(
         Err(err) => return err.into_response(),
     };
 
-    // Ensure every referenced chunk is present in CAS before committing
+    if let Err(quota_err) =
+        check_user_quota(&db, user_id, &username, &pc_hostname, &manifest, false)
+    {
+        return quota_err.into_response();
+    }
+
     for file in &manifest.files {
         for hash in &file.chunks {
             if !cas::chunk_exists(hash) {
@@ -251,4 +335,124 @@ async fn handle_sync_commit(
         username, file_count, total_bytes
     );
     (StatusCode::OK, "Delta sync committed").into_response()
+}
+
+// --- POWER-CUT RECOVERY ENDPOINTS ---
+
+async fn handle_recovery_plan(
+    headers: HeaderMap,
+    Json(manifest): Json<WorkspaceManifest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_lab_recovery_key(&headers) {
+        return err.into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(SyncPlanResponse {
+            missing_chunks: compute_missing_chunks(&manifest),
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_recovery_upload_chunk(
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Err(err) = require_lab_recovery_key(&headers) {
+        return err.into_response();
+    }
+
+    match cas::verify_and_store_zst_chunk(&hash, &body) {
+        Ok(()) => (StatusCode::OK, "Stored").into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn handle_recovery_commit(
+    State(db): State<Arc<Db>>,
+    headers: HeaderMap,
+    Json(req): Json<RecoveryCommitRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_lab_recovery_key(&headers) {
+        return err.into_response();
+    }
+
+    let uname = req.username.trim();
+    if uname.is_empty()
+        || uname.contains('/')
+        || uname.contains('\\')
+        || uname.contains("..")
+        || !db.user_exists(uname)
+    {
+        return (StatusCode::BAD_REQUEST, "Unknown or invalid recovery user").into_response();
+    }
+
+    for file in &req.manifest.files {
+        for hash in &file.chunks {
+            if !cas::chunk_exists(hash) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Missing chunk {} in CAS store", hash),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let safe_label: String = req
+        .recovered_at_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let folder_name = format!(
+        "Recovery_{}",
+        if safe_label.is_empty() {
+            "PowerCut"
+        } else {
+            &safe_label
+        }
+    );
+
+    if let Err(msg) = cas::merge_recovery_into_manifest(uname, &folder_name, &req.manifest) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+    }
+
+    let (file_count, total_bytes) = req.manifest.stats();
+    db.set_user_recovery_notice(
+        uname,
+        &format!(
+            "Recovered {} files from last power failure -> Desktop\\{}",
+            file_count, folder_name
+        ),
+    );
+    db.log_recovery_event(
+        uname,
+        &req.pc_hostname,
+        &format!(
+            "Merged {} files ({} bytes) into {}",
+            file_count, total_bytes, folder_name
+        ),
+    );
+
+    println!(
+        "Power-cut recovery merged for '{}' into {} ({} files)",
+        uname, folder_name, file_count
+    );
+    (StatusCode::OK, "Recovery merged into vault").into_response()
+}
+
+fn compute_missing_chunks(manifest: &WorkspaceManifest) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for file in &manifest.files {
+        for hash in &file.chunks {
+            if seen.insert(hash.clone()) && !cas::chunk_exists(hash) {
+                missing.push(hash.clone());
+            }
+        }
+    }
+    missing
 }

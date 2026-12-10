@@ -1,22 +1,23 @@
 component HowrButton inherits Rectangle {
     in property <string> label;
-    in property <color> bg-color: #0ea5e9;
-    in property <color> hover-color: #38bdf8;
+    in property <color> bg-color: #7e22ce;
+    in property <color> hover-color: #9333ea;
     in property <color> border-col: transparent;
     in property <color> text-color: #ffffff;
     in property <bool> is-enabled: true;
+    in property <length> font-sz: 13px;
     callback clicked();
 
-    height: 44px;
+    height: 38px;
     border-radius: 8px;
     border-width: border-col == transparent ? 0px : 1px;
     border-color: border-col;
-    background: !is-enabled ? #1e293b : (ta.has-hover ? hover-color : bg-color);
+    background: !is-enabled ? #1c1c1c : (ta.has-hover ? hover-color : bg-color);
 
     Text {
         text: root.label;
-        color: !root.is-enabled ? #64748b : root.text-color;
-        font-size: 14px;
+        color: !root.is-enabled ? #666666 : root.text-color;
+        font-size: root.font-sz;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -36,21 +37,24 @@ export component LoginWindow inherits Window {
 
     in-out property <bool> logged-in: false;
     in-out property <bool> busy: false;
+    in-out property <bool> recovering: false;
     in-out property <bool> server-found: false;
     in-out property <bool> dev-mode: false;
     in-out property <string> server-status: "Searching for HoWR server on LAN...";
+    in-out property <string> recovery-status-text: "";
+    in-out property <string> recovery-notice: "";
+    in-out property <string> quota-warning: "";
     in-out property <string> active-user: "";
     in-out property <string> status-text: "";
     in-out property <string> confirm-mode: "";
 
-    width: logged-in ? 520px : 1920px;
-    height: logged-in ? 195px : 1080px;
-    background: #0b1120;
+    background: #000000;
 
     callback login-clicked(string, string);
     callback logout-clicked();
     callback redownload-clicked();
     callback discard-clicked();
+    callback dismiss-quota-clicked();
     callback dev-exit-clicked();
 
     // =========================================================
@@ -59,7 +63,7 @@ export component LoginWindow inherits Window {
     if !logged-in : Rectangle {
         width: 100%;
         height: 100%;
-        background: #0b1120;
+        background: #000000;
 
         FocusScope {
             key-pressed(event) => {
@@ -71,257 +75,369 @@ export component LoginWindow inherits Window {
             }
         }
 
-        Rectangle {
-            width: 440px;
-            height: 460px;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            background: #1e293b;
-            border-radius: 14px;
-            border-width: 1px;
-            border-color: #334155;
+        VerticalLayout {
+            alignment: center;
+            padding: 20px;
 
-            VerticalLayout {
-                padding: 32px;
-                spacing: 14px;
+            HorizontalLayout {
+                alignment: center;
 
-                // HoWR Pill Badge
-                HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 76px;
-                        height: 26px;
-                        border-radius: 13px;
-                        background: #0c4a6e;
-                        border-width: 1px;
-                        border-color: #0ea5e9;
-                        Text {
-                            text: "HoWR";
-                            color: #38bdf8;
-                            font-size: 13px;
-                            font-weight: 800;
+                Rectangle {
+                    width: Math.min(400px, root.width - 40px);
+                    background: #141414;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: root.recovering ? #be123c : #2a2a2a;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: #000000cc;
+
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 14px;
+
+                        // Brand Pill (Emerald Green Highlight)
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 72px;
+                                height: 24px;
+                                border-radius: 12px;
+                                background: #052e16;
+                                border-width: 1px;
+                                border-color: #10b981;
+                                Text {
+                                    text: "HoWR";
+                                    color: #34d399;
+                                    font-size: 12px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: root.recovering ? "System Recovery in Progress" : "Workstation Locked";
+                                color: root.recovering ? #fda4af : #ffffff;
+                                font-size: 20px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: 4px;
+                                    border-radius: 3.5px;
+                                    background: root.server-found ? #10b981 : #a3a3a3;
+                                }
+                                Text {
+                                    text: root.server-status;
+                                    color: root.server-found ? #34d399 : #a3a3a3;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                }
+                            }
+                        }
+
+                        // Power-Cut Quarantine Alert
+                        if root.recovering : Rectangle {
+                            background: #2a0811;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #be123c;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: root.recovery-status-text;
+                                    color: #fecdd3;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Inputs
+                        VerticalLayout {
+                            spacing: 10px;
+
+                            Rectangle {
+                                height: 40px;
+                                background: #0a0a0a;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: user-input.has-focus ? #10b981 : #2e2e2e;
+
+                                user-input := TextInput {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    color: root.recovering ? #666666 : #ffffff;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    enabled: !root.busy && !root.recovering;
+                                }
+
+                                if user-input.text == "" : Text {
+                                    x: 12px;
+                                    text: "Student Username";
+                                    color: #666666;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                height: 40px;
+                                background: #0a0a0a;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: pass-input.has-focus ? #10b981 : #2e2e2e;
+
+                                pass-input := TextInput {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    color: root.recovering ? #666666 : #ffffff;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    input-type: InputType.password;
+                                    enabled: !root.busy && !root.recovering;
+                                    accepted => {
+                                        if (!root.recovering && !root.busy) {
+                                            root.login-clicked(user-input.text, pass-input.text);
+                                            pass-input.text = "";
+                                        }
+                                    }
+                                }
+
+                                if pass-input.text == "" : Text {
+                                    x: 12px;
+                                    text: "Password";
+                                    color: #666666;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Royal Purple Primary Action Button
+                        HowrButton {
+                            label: root.recovering ? "Recovering Workspace..." : (root.busy ? "Unlocking..." : "Unlock Workspace");
+                            height: 40px;
+                            bg-color: #7e22ce;
+                            hover-color: #9333ea;
+                            text-color: #ffffff;
+                            is-enabled: !root.busy && !root.recovering;
+                            clicked => {
+                                root.login-clicked(user-input.text, pass-input.text);
+                                pass-input.text = "";
+                            }
+                        }
+
+                        if root.dev-mode : HowrButton {
+                            label: "Exit Dev Mode (Esc)";
+                            height: 34px;
+                            font-sz: 12px;
+                            bg-color: #1f1f1f;
+                            hover-color: #2e2e2e;
+                            border-col: #3a3a3a;
+                            text-color: #d4d4d4;
+                            clicked => { root.dev-exit-clicked(); }
+                        }
+
+                        if root.status-text != "" : Text {
+                            text: root.status-text;
+                            color: root.recovering ? #34d399 : #fda4af;
+                            font-size: 12px;
                             horizontal-alignment: center;
-                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "The Northern Power Labs";
+                            color: #555555;
+                            font-size: 10px;
+                            horizontal-alignment: center;
                         }
                     }
-                }
-
-                Text {
-                    text: "Workstation Locked";
-                    color: #f8fafc;
-                    font-size: 22px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
-
-                // Live Server Connection Badge
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        y: 4px;
-                        border-radius: 4px;
-                        background: root.server-found ? #22c55e : #f59e0b;
-                    }
-                    Text {
-                        text: root.server-status;
-                        color: root.server-found ? #86efac : #fcd34d;
-                        font-size: 12px;
-                        font-weight: 600;
-                    }
-                }
-
-                // Username Input
-                Rectangle {
-                    height: 42px;
-                    background: #0f172a;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: user-input.has-focus ? #0ea5e9 : #334155;
-
-                    user-input := TextInput {
-                        x: 12px;
-                        width: parent.width - 24px;
-                        height: parent.height;
-                        color: #f8fafc;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                        enabled: !root.busy;
-                    }
-
-                    if user-input.text == "" : Text {
-                        x: 12px;
-                        text: "Student Username";
-                        color: #64748b;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // Password Input
-                Rectangle {
-                    height: 42px;
-                    background: #0f172a;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: pass-input.has-focus ? #0ea5e9 : #334155;
-
-                    pass-input := TextInput {
-                        x: 12px;
-                        width: parent.width - 24px;
-                        height: parent.height;
-                        color: #f8fafc;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                        input-type: InputType.password;
-                        enabled: !root.busy;
-                        accepted => {
-                            root.login-clicked(user-input.text, pass-input.text);
-                            pass-input.text = "";
-                        }
-                    }
-
-                    if pass-input.text == "" : Text {
-                        x: 12px;
-                        text: "Password";
-                        color: #64748b;
-                        font-size: 14px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // Primary Unlock Button
-                HowrButton {
-                    label: root.busy ? "Unlocking Workspace..." : "Unlock Workspace";
-                    height: 44px;
-                    bg-color: #0ea5e9;
-                    hover-color: #38bdf8;
-                    text-color: #0b1120;
-                    is-enabled: !root.busy;
-                    clicked => {
-                        root.login-clicked(user-input.text, pass-input.text);
-                        pass-input.text = "";
-                    }
-                }
-
-                // Dev Escape Button (Hidden in release builds)
-                if root.dev-mode : HowrButton {
-                    label: "Exit (Esc)";
-                    height: 40px;
-                    bg-color: #1e293b;
-                    hover-color: #334155;
-                    border-col: #475569;
-                    text-color: #cbd5e1;
-                    clicked => { root.dev-exit-clicked(); }
-                }
-
-                if root.status-text != "" : Text {
-                    text: root.status-text;
-                    color: #f87171;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-
-                Text {
-                    text: "The Northern Power Labs";
-                    color: #64748b;
-                    font-size: 11px;
-                    horizontal-alignment: center;
                 }
             }
         }
     }
 
     // =========================================================
-    // STATE 2: ACTIVE FLOATING SESSION BAR
+    // STATE 2: COMPACT FLOATING SESSION DOCK
     // =========================================================
     if logged-in : Rectangle {
         width: 100%;
         height: 100%;
-        background: #0f172a;
+        background: #121212;
         border-width: 1px;
-        border-color: #334155;
+        border-color: root.quota-warning != "" ? #be123c : #2e2e2e;
 
         VerticalLayout {
-            padding: 16px;
-            spacing: 12px;
+            padding: 12px;
+            spacing: 8px;
 
+            // Header Row: User + Green Highlight Status
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle {
-                    width: 10px;
-                    height: 10px;
-                    y: 5px;
-                    border-radius: 5px;
-                    background: #22c55e;
+                    width: 8px;
+                    height: 8px;
+                    y: 4px;
+                    border-radius: 4px;
+                    background: root.quota-warning != "" ? #e11d48 : #10b981;
                 }
                 Text {
-                    text: "HoWR Active: " + root.active-user;
-                    color: #f8fafc;
-                    font-size: 15px;
+                    text: root.active-user;
+                    color: #ffffff;
+                    font-size: 13px;
                     font-weight: 700;
+                }
+                Text {
+                    text: root.status-text != "" ? "• " + root.status-text : "• Desktop Active";
+                    color: root.quota-warning != "" ? #fda4af : #34d399;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
 
+            // Brick 16: Hard Quota Exceeded Warning Dialog
+            if root.quota-warning != "" : Rectangle {
+                background: #24070e;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #be123c;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    Text {
+                        text: "Storage Quota Exceeded — Files Kept Safe Locally";
+                        color: #fda4af;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        text: root.quota-warning;
+                        color: #ffffff;
+                        font-size: 11px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "• Delete unnecessary large files or build caches from Desktop\n• Move old/infrequent files to cloud storage (Drive / OneDrive)\n• Or contact your lab administrator to extend your quota";
+                        color: #d4d4d4;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+
+                    HowrButton {
+                        label: "Got It — Free Up Space & Retry";
+                        height: 28px;
+                        font-sz: 11px;
+                        bg-color: #be123c;
+                        hover-color: #e11d48;
+                        text-color: #ffffff;
+                        clicked => { root.dismiss-quota-clicked(); }
+                    }
+                }
+            }
+
+            // Cross-PC Recovery Banner (Emerald Green Highlight)
+            if root.recovery-notice != "" && root.quota-warning == "" : Rectangle {
+                background: #052e16;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #10b981;
+
+                VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.recovery-notice;
+                        color: #6ee7b7;
+                        font-size: 10px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Default Action Row
             if root.confirm-mode == "" : VerticalLayout {
-                spacing: 10px;
+                spacing: 6px;
 
                 HowrButton {
-                    label: root.busy ? "Syncing Blocks..." : "Save & Logout";
-                    height: 44px;
-                    bg-color: #0ea5e9;
-                    hover-color: #38bdf8;
-                    text-color: #0b1120;
+                    label: root.busy ? "Syncing Desktop..." : "Save & Logout";
+                    height: 36px;
+                    font-sz: 13px;
+                    bg-color: #7e22ce;
+                    hover-color: #9333ea;
+                    text-color: #ffffff;
                     is-enabled: !root.busy;
                     clicked => { root.logout-clicked(); }
                 }
 
                 HorizontalLayout {
-                    spacing: 10px;
-
+                    spacing: 6px;
                     HowrButton {
-                        label: "Re-download Files";
-                        height: 38px;
-                        bg-color: #1e293b;
-                        hover-color: #334155;
-                        border-col: #475569;
-                        text-color: #e2e8f0;
+                        label: "Restore";
+                        height: 30px;
+                        font-sz: 11px;
+                        bg-color: #1f1f1f;
+                        hover-color: #2e2e2e;
+                        border-col: #383838;
+                        text-color: #ffffff;
                         is-enabled: !root.busy;
                         clicked => { root.confirm-mode = "redownload"; }
                     }
-
                     HowrButton {
-                        label: "Discard & Logout";
-                        height: 38px;
-                        bg-color: #450a0a;
-                        hover-color: #7f1d1d;
-                        border-col: #991b1b;
-                        text-color: #fecaca;
+                        label: "Discard";
+                        height: 30px;
+                        font-sz: 11px;
+                        bg-color: #be123c;
+                        hover-color: #e11d48;
+                        text-color: #ffffff;
                         is-enabled: !root.busy;
                         clicked => { root.confirm-mode = "discard"; }
                     }
                 }
             }
 
+            // Confirm Restore
             if root.confirm-mode == "redownload" : VerticalLayout {
-                spacing: 8px;
+                spacing: 6px;
                 Text {
-                    text: "Overwrite matching files from server? (New local files stay safe)";
-                    color: #fbbf24;
-                    font-size: 12px;
+                    text: "Overwrite matching Desktop files from server?";
+                    color: #34d399;
+                    font-size: 11px;
                     font-weight: 600;
-                    wrap: word-wrap;
                 }
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 6px;
                     HowrButton {
-                        label: "Yes, Re-download";
-                        height: 38px;
-                        bg-color: #d97706;
-                        hover-color: #f59e0b;
+                        label: "Confirm Restore";
+                        height: 32px;
+                        font-sz: 11px;
+                        bg-color: #7e22ce;
+                        hover-color: #9333ea;
                         text-color: #ffffff;
                         clicked => {
                             root.confirm-mode = "";
@@ -330,30 +446,33 @@ export component LoginWindow inherits Window {
                     }
                     HowrButton {
                         label: "Cancel";
-                        height: 38px;
-                        bg-color: #334155;
-                        hover-color: #475569;
-                        text-color: #f8fafc;
+                        height: 32px;
+                        font-sz: 11px;
+                        bg-color: #242424;
+                        hover-color: #333333;
+                        text-color: #ffffff;
                         clicked => { root.confirm-mode = ""; }
                     }
                 }
             }
 
+            // Confirm Discard
             if root.confirm-mode == "discard" : VerticalLayout {
-                spacing: 8px;
+                spacing: 6px;
                 Text {
-                    text: "Wipe ALL local files without saving?";
-                    color: #f87171;
-                    font-size: 12px;
+                    text: "Wipe ALL Desktop files without saving?";
+                    color: #fda4af;
+                    font-size: 11px;
                     font-weight: 600;
                 }
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 6px;
                     HowrButton {
-                        label: "Yes, Wipe & Logout";
-                        height: 38px;
-                        bg-color: #dc2626;
-                        hover-color: #ef4444;
+                        label: "Wipe & Logout";
+                        height: 32px;
+                        font-sz: 11px;
+                        bg-color: #be123c;
+                        hover-color: #e11d48;
                         text-color: #ffffff;
                         clicked => {
                             root.confirm-mode = "";
@@ -362,20 +481,14 @@ export component LoginWindow inherits Window {
                     }
                     HowrButton {
                         label: "Cancel";
-                        height: 38px;
-                        bg-color: #334155;
-                        hover-color: #475569;
-                        text-color: #f8fafc;
+                        height: 32px;
+                        font-sz: 11px;
+                        bg-color: #242424;
+                        hover-color: #333333;
+                        text-color: #ffffff;
                         clicked => { root.confirm-mode = ""; }
                     }
                 }
-            }
-
-            if root.status-text != "" : Text {
-                text: root.status-text;
-                color: #38bdf8;
-                font-size: 12px;
-                wrap: word-wrap;
             }
         }
     }

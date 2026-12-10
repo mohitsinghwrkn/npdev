@@ -1,6 +1,6 @@
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
+    env,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
@@ -22,39 +22,12 @@ pub fn set_kiosk_locked(locked: bool) {
     KIOSK_LOCKED.store(locked, Ordering::SeqCst);
 }
 
-/// Resolves workspace path:
-/// - In dev mode (`HOWR_DEV_PATHS=1` or debug build), uses `../client_desktop/wrkn`
-/// - In production (`--release`), uses `%USERPROFILE%\Desktop\wrkn`
-pub fn resolve_wrkn_dir() -> PathBuf {
-    if env::var("HOWR_DEV_PATHS").is_ok() || cfg!(debug_assertions) {
-        return PathBuf::from("../client_desktop/wrkn");
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        return Path::new(&profile).join("Desktop").join("wrkn");
-    }
-    PathBuf::from(r"C:\Users\Public\Desktop\wrkn")
-}
-
-/// System-wide state directory (`C:\ProgramData\HoWR` in release, `../client_desktop` in debug)
+/// System-wide state directory (`C:\ProgramData\HoWR` in release, `../client_state` in debug)
 pub fn resolve_state_dir() -> PathBuf {
     if env::var("HOWR_DEV_PATHS").is_ok() || cfg!(debug_assertions) {
-        return PathBuf::from("../client_desktop");
+        return PathBuf::from("../client_state");
     }
     PathBuf::from(r"C:\ProgramData\HoWR")
-}
-
-/// Writes an active session lock file containing the target wrkn path so `howr_wdog`
-/// can wipe leftover student files after a power cut or crash.
-pub fn write_session_lock(wrkn_dir: &Path) {
-    let state_dir = resolve_state_dir();
-    let _ = fs::create_dir_all(&state_dir);
-    let lock_file = state_dir.join("active_session.lock");
-    let _ = fs::write(lock_file, wrkn_dir.to_string_lossy().as_bytes());
-}
-
-pub fn clear_session_lock() {
-    let lock_file = resolve_state_dir().join("active_session.lock");
-    let _ = fs::remove_file(lock_file);
 }
 
 /// Starts a background Windows WH_KEYBOARD_LL hook thread in release builds.

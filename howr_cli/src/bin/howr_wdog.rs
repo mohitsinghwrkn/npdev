@@ -40,7 +40,6 @@ const STATE_DIR: &str = r"C:\ProgramData\HoWR";
 define_windows_service!(ffi_service_main, watchdog_service_main);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Allow running interactively with `howr_wdog.exe --console` for testing
     if env::args().any(|a| a == "--console") {
         println!("HoWR Watchdog running in console test mode (Ctrl+C to stop)...");
         let (_tx, rx) = mpsc::channel();
@@ -97,9 +96,6 @@ fn watchdog_service_main(_arguments: Vec<OsString>) {
 fn watchdog_loop(shutdown_rx: mpsc::Receiver<()>) {
     let _ = fs::create_dir_all(STATE_DIR);
 
-    // Immediate power-cut cleanup before launching lock UI
-    cleanup_stale_session_if_needed();
-
     loop {
         if shutdown_rx
             .recv_timeout(Duration::from_millis(1500))
@@ -110,30 +106,14 @@ fn watchdog_loop(shutdown_rx: mpsc::Receiver<()>) {
 
         #[cfg(windows)]
         {
+            // Note: Do NOT delete Desktop files here. If `active_session.json` is present after a
+            // power cut, `howr_cli.exe` locks the screen on startup, uploads the leftover Desktop
+            // to the server's recovery quarantine, and then cleans the Desktop safely.
             if !is_process_running("howr_cli.exe") {
-                // If howr_cli died unexpectedly while locked, wipe leftover wrkn before relaunching
-                cleanup_stale_session_if_needed();
                 launch_howr_cli_in_active_session();
             }
         }
     }
-}
-
-/// Checks `C:\ProgramData\HoWR\active_session.lock`. If present when `howr_cli.exe` is dead,
-/// wipes the leftover `wrkn` workspace so a crash or power cut never leaks student files.
-fn cleanup_stale_session_if_needed() {
-    let lock_path = Path::new(STATE_DIR).join("active_session.lock");
-    if !lock_path.exists() {
-        return;
-    }
-
-    if let Ok(wrkn_str) = fs::read_to_string(&lock_path) {
-        let wrkn_path = PathBuf::from(wrkn_str.trim());
-        if wrkn_path.exists() && wrkn_path.ends_with("wrkn") {
-            let _ = fs::remove_dir_all(&wrkn_path);
-        }
-    }
-    let _ = fs::remove_file(&lock_path);
 }
 
 fn resolve_cli_exe_path() -> PathBuf {
@@ -183,7 +163,6 @@ fn is_process_running(target_name: &str) -> bool {
     }
 }
 
-/// Launches `howr_cli.exe` from Session 0 (SYSTEM service) into the active desktop user session
 #[cfg(windows)]
 fn launch_howr_cli_in_active_session() {
     let cli_path = resolve_cli_exe_path();
