@@ -40,6 +40,7 @@ export component LoginWindow inherits Window {
     in-out property <bool> recovering: false;
     in-out property <bool> server-found: false;
     in-out property <bool> dev-mode: false;
+    in-out property <bool> can-undo: false;
     in-out property <string> server-status: "Searching for HoWR server on LAN...";
     in-out property <string> recovery-status-text: "";
     in-out property <string> recovery-notice: "";
@@ -53,6 +54,7 @@ export component LoginWindow inherits Window {
     callback login-clicked(string, string);
     callback logout-clicked();
     callback redownload-clicked();
+    callback undo-clicked();
     callback discard-clicked();
     callback dismiss-quota-clicked();
     callback dev-exit-clicked();
@@ -95,7 +97,6 @@ export component LoginWindow inherits Window {
                         padding: 28px;
                         spacing: 14px;
 
-                        // Brand Pill (Emerald Green Highlight)
                         HorizontalLayout {
                             alignment: center;
                             Rectangle {
@@ -145,7 +146,6 @@ export component LoginWindow inherits Window {
                             }
                         }
 
-                        // Power-Cut Quarantine Alert
                         if root.recovering : Rectangle {
                             background: #2a0811;
                             border-radius: 8px;
@@ -165,7 +165,6 @@ export component LoginWindow inherits Window {
                             }
                         }
 
-                        // Inputs
                         VerticalLayout {
                             spacing: 10px;
 
@@ -229,7 +228,6 @@ export component LoginWindow inherits Window {
                             }
                         }
 
-                        // Royal Purple Primary Action Button
                         HowrButton {
                             label: root.recovering ? "Recovering Workspace..." : (root.busy ? "Unlocking..." : "Unlock Workspace");
                             height: 40px;
@@ -288,7 +286,6 @@ export component LoginWindow inherits Window {
             padding: 12px;
             spacing: 8px;
 
-            // Header Row: User + Green Highlight Status
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle {
@@ -313,7 +310,6 @@ export component LoginWindow inherits Window {
                 }
             }
 
-            // Brick 16: Hard Quota Exceeded Warning Dialog
             if root.quota-warning != "" : Rectangle {
                 background: #24070e;
                 border-radius: 8px;
@@ -358,7 +354,6 @@ export component LoginWindow inherits Window {
                 }
             }
 
-            // Cross-PC Recovery Banner (Emerald Green Highlight)
             if root.recovery-notice != "" && root.quota-warning == "" : Rectangle {
                 background: #052e16;
                 border-radius: 6px;
@@ -380,7 +375,6 @@ export component LoginWindow inherits Window {
                 }
             }
 
-            // Default Action Row
             if root.confirm-mode == "" : VerticalLayout {
                 spacing: 6px;
 
@@ -421,11 +415,11 @@ export component LoginWindow inherits Window {
                 }
             }
 
-            // Confirm Restore
+            // Restore Options: Current Session OR 1-Level Undo (Previous Session)
             if root.confirm-mode == "redownload" : VerticalLayout {
                 spacing: 6px;
                 Text {
-                    text: "Overwrite matching Desktop files from server?";
+                    text: root.can-undo ? "Restore current files or roll back to previous session:" : "Overwrite matching Desktop files from server?";
                     color: #34d399;
                     font-size: 11px;
                     font-weight: 600;
@@ -433,7 +427,20 @@ export component LoginWindow inherits Window {
                 HorizontalLayout {
                     spacing: 6px;
                     HowrButton {
-                        label: "Confirm Restore";
+                        label: "Current";
+                        height: 32px;
+                        font-sz: 11px;
+                        bg-color: #1f1f1f;
+                        hover-color: #2e2e2e;
+                        border-col: #383838;
+                        text-color: #ffffff;
+                        clicked => {
+                            root.confirm-mode = "";
+                            root.redownload-clicked();
+                        }
+                    }
+                    if root.can-undo : HowrButton {
+                        label: "Undo Last Sync";
                         height: 32px;
                         font-sz: 11px;
                         bg-color: #7e22ce;
@@ -441,7 +448,7 @@ export component LoginWindow inherits Window {
                         text-color: #ffffff;
                         clicked => {
                             root.confirm-mode = "";
-                            root.redownload-clicked();
+                            root.undo-clicked();
                         }
                     }
                     HowrButton {
@@ -456,7 +463,6 @@ export component LoginWindow inherits Window {
                 }
             }
 
-            // Confirm Discard
             if root.confirm-mode == "discard" : VerticalLayout {
                 spacing: 6px;
                 Text {

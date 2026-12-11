@@ -14,7 +14,7 @@ use axum::{
 use cas::WorkspaceManifest;
 use db::Db;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, env, fs, sync::Arc};
+use std::{collections::HashSet, env, fs, sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 struct LoginRequest {
@@ -29,6 +29,7 @@ struct LoginResponse {
     token: String,
     manifest: WorkspaceManifest,
     recovery_notice: String,
+    can_undo: bool,
 }
 
 #[derive(Serialize)]
@@ -58,6 +59,17 @@ async fn main() {
     cas::init_cas_store();
     cas::migrate_legacy_vaults();
 
+    // Brick 17: Startup Mark-and-Sweep GC (preserves manifest.json + prev_manifest.json)
+    let gc = cas::run_garbage_collection(Duration::from_secs(600));
+    if gc.deleted_chunks > 0 {
+        println!(
+            "Startup CAS GC swept {} orphaned chunks ({:.2} MB reclaimed; {} live chunks kept)",
+            gc.deleted_chunks,
+            gc.reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            gc.live_chunks
+        );
+    }
+
     let db_path = vault_root.join("howr.db");
     let database = Arc::new(
         Db::init(db_path.to_str().expect("Invalid DB path"))
@@ -68,14 +80,15 @@ async fn main() {
     let _mdns_guard = discovery::start_mdns_beacon(port);
 
     let app = Router::new()
-        // CAS Delta Sync API
+        // CAS Delta Sync & 1-Level Undo API
         .route("/login", post(handle_login))
         .route("/sync/manifest", get(handle_get_manifest))
         .route("/sync/chunk/{hash}", get(handle_get_chunk))
         .route("/sync/plan", post(handle_sync_plan))
         .route("/sync/upload/{hash}", post(handle_upload_chunk))
         .route("/sync/commit", post(handle_sync_commit))
-        // Power-Cut Recovery (merges directly into user's regular manifest.json)
+        .route("/sync/undo", post(handle_sync_undo))
+        // Power-Cut Recovery
         .route("/recovery/plan", post(handle_recovery_plan))
         .route("/recovery/upload/{hash}", post(handle_recovery_upload_chunk))
         .route("/recovery/commit", post(handle_recovery_commit))
@@ -83,8 +96,10 @@ async fn main() {
         .route("/admin", get(admin::admin_dashboard))
         .route("/admin/login", post(admin::admin_login))
         .route("/admin/logout", post(admin::admin_logout))
+        .route("/admin/gc", post(admin::run_gc_action))
         .route("/admin/users/create", post(admin::create_user_action))
         .route("/admin/users/update", post(admin::update_user_action))
+        .route("/admin/users/undo", post(admin::undo_user_action))
         .route("/admin/users/reset-folder", post(admin::reset_folder_action))
         .route("/admin/users/delete", post(admin::delete_user_action))
         .with_state(database)
@@ -170,7 +185,7 @@ fn check_user_quota(
     Ok(())
 }
 
-// 1. LOGIN: Returns user's regular manifest.json + one-time recovery_notice (cleared on read)
+// 1. LOGIN
 async fn handle_login(
     State(db): State<Arc<Db>>,
     Json(payload): Json<LoginRequest>,
@@ -189,12 +204,14 @@ async fn handle_login(
 
     let manifest = cas::load_user_manifest(&payload.username);
     let recovery_notice = db.take_user_recovery_notice(&payload.username);
+    let can_undo = cas::has_prev_manifest(&payload.username);
 
     println!(
-        "Unlocked '{}' on {} ({} files in manifest)",
+        "Unlocked '{}' on {} ({} files, can_undo={})",
         payload.username,
         pc,
-        manifest.files.len()
+        manifest.files.len(),
+        can_undo
     );
 
     (
@@ -207,6 +224,7 @@ async fn handle_login(
             token,
             manifest,
             recovery_notice,
+            can_undo,
         }),
     )
         .into_response()
@@ -287,7 +305,7 @@ async fn handle_upload_chunk(
     }
 }
 
-// 6. COMMIT MANIFEST & LOGOUT
+// 6. COMMIT MANIFEST & LOGOUT (Rotates manifest.json -> prev_manifest.json)
 async fn handle_sync_commit(
     State(db): State<Arc<Db>>,
     headers: HeaderMap,
@@ -335,6 +353,32 @@ async fn handle_sync_commit(
         username, file_count, total_bytes
     );
     (StatusCode::OK, "Delta sync committed").into_response()
+}
+
+// 7. BRICK 17: 1-LEVEL UNDO ROLLBACK (Restores prev_manifest.json and returns it)
+async fn handle_sync_undo(
+    State(db): State<Arc<Db>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_, username, pc_hostname, _) = match require_session(&db, &headers) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+
+    match cas::undo_user_manifest(&username) {
+        Ok(restored) => {
+            db.log_recovery_event(
+                &username,
+                &pc_hostname,
+                &format!(
+                    "Rolled back workspace to previous session ({} files)",
+                    restored.files.len()
+                ),
+            );
+            (StatusCode::OK, Json(restored)).into_response()
+        }
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 // --- POWER-CUT RECOVERY ENDPOINTS ---
@@ -416,30 +460,44 @@ async fn handle_recovery_commit(
         }
     );
 
-    if let Err(msg) = cas::merge_recovery_into_manifest(uname, &folder_name, &req.manifest) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+    let recovered_count =
+        match cas::merge_recovery_into_manifest(uname, &folder_name, &req.manifest) {
+            Ok(count) => count,
+            Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+        };
+
+    if recovered_count == 0 {
+        db.log_recovery_event(
+            uname,
+            &req.pc_hostname,
+            "Power-cut scan matched saved vault (0 unsaved changes; skipped Recovery folder)",
+        );
+        println!(
+            "Power-cut scan for '{}': no unsaved changes compared to saved vault",
+            uname
+        );
+        return (StatusCode::OK, "No unsaved changes").into_response();
     }
 
-    let (file_count, total_bytes) = req.manifest.stats();
     db.set_user_recovery_notice(
         uname,
         &format!(
-            "Recovered {} files from last power failure -> Desktop\\{}",
-            file_count, folder_name
+            "Recovered {} modified/new files from power failure -> Desktop\\{}",
+            recovered_count, folder_name
         ),
     );
     db.log_recovery_event(
         uname,
         &req.pc_hostname,
         &format!(
-            "Merged {} files ({} bytes) into {}",
-            file_count, total_bytes, folder_name
+            "Merged {} unsaved files into {}",
+            recovered_count, folder_name
         ),
     );
 
     println!(
-        "Power-cut recovery merged for '{}' into {} ({} files)",
-        uname, folder_name, file_count
+        "Power-cut recovery merged for '{}' into {} ({} unsaved files)",
+        uname, folder_name, recovered_count
     );
     (StatusCode::OK, "Recovery merged into vault").into_response()
 }

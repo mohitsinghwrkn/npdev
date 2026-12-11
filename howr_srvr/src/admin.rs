@@ -8,7 +8,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
 };
 use serde::Deserialize;
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 pub struct AdminQuery {
@@ -75,7 +75,6 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Reads logical file count and size from user's CAS manifest.json
 fn inspect_user_manifest(username: &str) -> (usize, String) {
     let manifest = cas::load_user_manifest(username);
     let (files, bytes) = manifest.stats();
@@ -107,6 +106,21 @@ pub async fn admin_dashboard(
         } else {
             r#"<span class="badge badge-student">STUDENT</span>"#
         };
+        let undo_btn = if cas::has_prev_manifest(&u.username) {
+            format!(
+                r#"<form method="post" action="/admin/users/undo" style="display:inline;" onsubmit="return confirm('Restore {}\'s previous session backup?');">
+                    <input type="hidden" name="user_id" value="{}">
+                    <input type="hidden" name="username" value="{}">
+                    <button type="submit" class="btn btn-secondary" title="Swap active manifest with prev_manifest.json">Undo Sync</button>
+                </form>"#,
+                escape_html(&u.username),
+                u.id,
+                escape_html(&u.username)
+            )
+        } else {
+            String::new()
+        };
+
         let delete_btn = if u.username == "admin" {
             r#"<span class="muted">Protected</span>"#.to_string()
         } else {
@@ -137,6 +151,7 @@ pub async fn admin_dashboard(
                 </td>
                 <td>{} files<br><span class="muted">{} / {} MB</span></td>
                 <td>
+                    {}
                     <form method="post" action="/admin/users/reset-folder" style="display:inline;" onsubmit="return confirm('Reset {}\'s workspace to empty?');">
                         <input type="hidden" name="user_id" value="{}">
                         <input type="hidden" name="username" value="{}">
@@ -154,6 +169,7 @@ pub async fn admin_dashboard(
             file_count,
             size_str,
             u.quota_mb,
+            undo_btn,
             escape_html(&u.username),
             u.id,
             escape_html(&u.username),
@@ -214,9 +230,14 @@ pub async fn admin_dashboard(
             <h1>Lab Admin Console</h1>
             <p class="muted">The Northern Power Labs • BLAKE3 CAS Pool: {} unique chunks ({} on disk)</p>
         </div>
-        <form method="post" action="/admin/logout">
-            <button type="submit" class="btn btn-secondary">Sign Out</button>
-        </form>
+        <div class="inline-form">
+            <form method="post" action="/admin/gc">
+                <button type="submit" class="btn btn-secondary" title="Sweep orphaned chunks not in manifest.json or prev_manifest.json">Run CAS GC</button>
+            </form>
+            <form method="post" action="/admin/logout">
+                <button type="submit" class="btn btn-secondary">Sign Out</button>
+            </form>
+        </div>
     </header>
 
     {}
@@ -313,6 +334,50 @@ pub async fn admin_logout(State(db): State<Arc<Db>>, headers: HeaderMap) -> impl
         )],
         Redirect::to("/admin"),
     )
+}
+
+pub async fn run_gc_action(State(db): State<Arc<Db>>, headers: HeaderMap) -> impl IntoResponse {
+    if !is_authenticated(&db, &headers) {
+        return Redirect::to("/admin").into_response();
+    }
+
+    let stats = cas::run_garbage_collection(Duration::from_secs(60));
+    let freed_mb = stats.reclaimed_bytes as f64 / (1024.0 * 1024.0);
+    let summary = format!(
+        "CAS GC swept {} orphaned chunks ({:.2} MB freed; {} live chunks kept).",
+        stats.deleted_chunks, freed_mb, stats.live_chunks
+    );
+    db.log_admin_event("CAS_GC", &summary);
+
+    Redirect::to(&format!("/admin?msg={}", url_encode(&summary))).into_response()
+}
+
+pub async fn undo_user_action(
+    State(db): State<Arc<Db>>,
+    headers: HeaderMap,
+    Form(form): Form<UserActionForm>,
+) -> impl IntoResponse {
+    if !is_authenticated(&db, &headers) {
+        return Redirect::to("/admin").into_response();
+    }
+
+    let uname = form.username.trim();
+    if uname.contains('/') || uname.contains('\\') || uname.contains("..") {
+        return Redirect::to("/admin?err=Invalid+username").into_response();
+    }
+
+    match cas::undo_user_manifest(uname) {
+        Ok(restored) => {
+            let msg = format!(
+                "Restored {}'s previous session ({} files).",
+                uname,
+                restored.files.len()
+            );
+            db.log_admin_event("UNDO_RESTORED", &msg);
+            Redirect::to(&format!("/admin?msg={}", url_encode(&msg))).into_response()
+        }
+        Err(err) => Redirect::to(&format!("/admin?err={}", url_encode(&err))).into_response(),
+    }
 }
 
 pub async fn create_user_action(

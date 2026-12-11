@@ -104,8 +104,8 @@ impl Db {
 
         if count == 0 {
             self.create_user("admin", "Lab Administrator", "admin", "admin", 2048)?;
-            self.create_user("stud", "Student One", "student", "stud", 500)?;
-            println!("Seeded default SQLite users: 'admin' and 'stud'");
+            self.create_user("stu", "Student One", "student", "stu", 500)?;
+            println!("Seeded default SQLite users: 'admin' and 'stu'");
         }
         Ok(())
     }

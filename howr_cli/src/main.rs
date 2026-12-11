@@ -53,6 +53,8 @@ struct LoginResponse {
     manifest: WorkspaceManifest,
     #[serde(default)]
     recovery_notice: String,
+    #[serde(default)]
+    can_undo: bool,
 }
 
 #[derive(Deserialize)]
@@ -230,13 +232,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(ui) = thread_ui.upgrade() {
                     ui.set_busy(false);
                     match result {
-                        Ok((file_count, token, recovery_notice)) => {
+                        Ok((file_count, token, recovery_notice, can_undo)) => {
                             kiosk::set_kiosk_locked(false);
                             *sess_store.lock().unwrap() = SessionState { token };
                             let has_notice = !recovery_notice.is_empty();
                             ui.set_active_user(user.into());
                             ui.set_confirm_mode("".into());
                             ui.set_quota_warning("".into());
+                            ui.set_can_undo(can_undo);
                             ui.set_recovery_notice(recovery_notice.into());
                             apply_window_mode(&ui, true, has_notice, false);
                             if !has_notice {
@@ -288,6 +291,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             ui.set_confirm_mode("".into());
                             ui.set_recovery_notice("".into());
                             ui.set_quota_warning("".into());
+                            ui.set_can_undo(false);
                             apply_window_mode(&ui, false, false, false);
                             ui.set_status_text(
                                 format!("Saved ({} new blocks synced)", uploaded_chunks).into(),
@@ -347,7 +351,42 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    // --- HANDLER 4: DISCARD & LOGOUT ---
+    // --- HANDLER 4: BRICK 17 1-LEVEL UNDO (ROLL BACK TO PREVIOUS SESSION) ---
+    let ui_undo = ui.as_weak();
+    let sess_undo = session.clone();
+    let url_undo = server_url.clone();
+    ui.on_undo_clicked(move || {
+        let token = sess_undo.lock().unwrap().token.clone();
+        let base_url = url_undo.lock().unwrap().clone();
+
+        if let Some(ui) = ui_undo.upgrade() {
+            ui.set_busy(true);
+            ui.set_status_text("Rolling back to previous session...".into());
+        }
+
+        let thread_ui = ui_undo.clone();
+        thread::spawn(move || {
+            let result = undo_previous_session(&base_url, &token);
+
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = thread_ui.upgrade() {
+                    ui.set_busy(false);
+                    match result {
+                        Ok(restored_count) => {
+                            ui.set_status_text(
+                                format!("Rolled back ({} files restored)", restored_count).into(),
+                            );
+                        }
+                        Err(err_msg) => {
+                            ui.set_status_text(err_msg.into());
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    // --- HANDLER 5: DISCARD & LOGOUT ---
     let ui_discard = ui.as_weak();
     let sess_discard = session.clone();
     ui.on_discard_clicked(move || {
@@ -368,12 +407,13 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_confirm_mode("".into());
             ui.set_recovery_notice("".into());
             ui.set_quota_warning("".into());
+            ui.set_can_undo(false);
             apply_window_mode(&ui, false, false, false);
             ui.set_status_text("".into());
         }
     });
 
-    // --- HANDLER 5: DISMISS QUOTA WARNING BANNER ---
+    // --- HANDLER 6: DISMISS QUOTA WARNING BANNER ---
     let ui_dismiss_q = ui.as_weak();
     ui.on_dismiss_quota_clicked(move || {
         if let Some(ui) = ui_dismiss_q.upgrade() {
@@ -384,7 +424,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // --- HANDLER 6: DEV ESCAPE HATCH ---
+    // --- HANDLER 7: DEV ESCAPE HATCH ---
     ui.on_dev_exit_clicked(|| {
         if cfg!(debug_assertions) {
             std::process::exit(0);
@@ -642,7 +682,7 @@ fn login_and_restore(
     base_url: &str,
     username: &str,
     password: &str,
-) -> Result<(usize, String, String), String> {
+) -> Result<(usize, String, String, bool), String> {
     let client = reqwest::blocking::Client::new();
     let hostname = env::var("COMPUTERNAME").ok();
 
@@ -691,6 +731,7 @@ fn login_and_restore(
         login_data.manifest.files.len(),
         login_data.token,
         login_data.recovery_notice,
+        login_data.can_undo,
     ))
 }
 
@@ -713,6 +754,33 @@ fn overlay_restore_from_server(base_url: &str, token: &str) -> Result<usize, Str
     let desktop_dir = desktop_fs::resolve_workspace_dir();
     std::fs::create_dir_all(&desktop_dir)
         .map_err(|e| format!("Failed to access Desktop: {}", e))?;
+
+    materialize_manifest(&client, base_url, token, &manifest, &desktop_dir)?;
+    Ok(manifest.files.len())
+}
+
+fn undo_previous_session(base_url: &str, token: &str) -> Result<usize, String> {
+    let client = reqwest::blocking::Client::new();
+    let response = client
+        .post(format!("{}/sync/undo", base_url))
+        .header("X-Session-Token", token)
+        .send()
+        .map_err(|_| "Cannot reach server to undo last sync".to_string())?;
+
+    if !response.status().is_success() {
+        let msg = response
+            .text()
+            .unwrap_or_else(|_| "Undo unavailable".to_string());
+        return Err(msg);
+    }
+
+    let manifest: WorkspaceManifest = response
+        .json()
+        .map_err(|e| format!("Invalid undo manifest: {}", e))?;
+
+    let desktop_dir = desktop_fs::resolve_workspace_dir();
+    desktop_fs::clean_user_desktop(&desktop_dir)
+        .map_err(|e| format!("Failed to clean Desktop for rollback: {}", e))?;
 
     materialize_manifest(&client, base_url, token, &manifest, &desktop_dir)?;
     Ok(manifest.files.len())
